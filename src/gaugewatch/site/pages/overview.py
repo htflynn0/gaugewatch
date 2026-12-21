@@ -5,12 +5,14 @@ judges a gauge itself. The wording stays careful until accuracy is measured (M3)
 gauge is "flagged as silent", "late" or "far outside its record", never "broken".
 """
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from html import escape
 
+from gaugewatch.history import ProblemHistory
 from gaugewatch.rules import LATE_AFTER, OUT_OF_RANGE_MARGIN, STALE_AFTER, Freshness
 from gaugewatch.site import layout
 from gaugewatch.site.build import SiteInput
+from gaugewatch.site.history import SiteHistory, build_history
 from gaugewatch.site.map import MapPoint, gauge_map, map_summary
 from gaugewatch.site.model import (
     MIN_HISTORY_HOURS,
@@ -49,16 +51,22 @@ _RULES = {
 def build(site: SiteInput) -> dict[str, str]:
     """Return ``index.html``, the overview of every judged level gauge."""
     latest = site.latest
+    model = build_model(site)
     body = overview_body(
-        build_model(site),
+        model,
         built_at=site.built_at,
         measures_read=len(latest.readings) if latest else 0,
+        history=build_history(site, model),
     )
     return {PATH: layout.page(layout.SITE_NAME, body, current=PATH)}
 
 
 def overview_body(
-    model: SiteModel, *, built_at: datetime, measures_read: int = 0
+    model: SiteModel,
+    *,
+    built_at: datetime,
+    measures_read: int = 0,
+    history: SiteHistory | None = None,
 ) -> str:
     """Return the overview's ``<main>`` contents.
 
@@ -66,7 +74,9 @@ def overview_body(
         model: The site model.
         built_at: When the site is being built, to say how old the data is.
         measures_read: How many measures the latest collection read, of every kind.
+        history: The problems' history; None or unavailable if there's none.
     """
+    history = history or SiteHistory(available=False)
     parts = [
         '<span class="gw-kicker">England\'s river gauges</span>',
         "<h1>Which river gauges can we trust right now?</h1>",
@@ -80,9 +90,10 @@ def overview_body(
             figures(model),
             coverage(model),
             gauge_map_section(model),
-            flag_section(model, Health.STALE),
-            flag_section(model, Health.OUT_OF_RANGE),
-            flag_section(model, Health.LATE),
+            changes_section(model, history),
+            flag_section(model, Health.STALE, history),
+            flag_section(model, Health.OUT_OF_RANGE, history),
+            flag_section(model, Health.LATE, history),
         ]
     parts += [what_we_check(), _style_guide_link()]
     return "\n".join(parts)
@@ -309,13 +320,17 @@ _NUMBER_HEADINGS = {
 }
 
 
-def flag_section(model: SiteModel, health: Health) -> str:
+def flag_section(
+    model: SiteModel, health: Health, history: SiteHistory | None = None
+) -> str:
     """Return a heading and a table of the gauges with this flag, or a sentence."""
     title, order, none = _SECTIONS[health]
     anchor = f"gw-{health.value}-heading"
     gauges = flagged_rows(model, health)
     if gauges:
-        content = flag_table(gauges, health, caption=f"{title}, {order}")
+        content = flag_table(
+            gauges, health, caption=f"{title}, {order}", history=history
+        )
     else:
         content = f"<p>{none}</p>"
     return f"""<section class="gw-section" aria-labelledby="{anchor}">
@@ -325,15 +340,23 @@ def flag_section(model: SiteModel, health: Health) -> str:
 </section>"""
 
 
-def flag_table(gauges: list[GaugeHealth], health: Health, *, caption: str) -> str:
+def flag_table(
+    gauges: list[GaugeHealth],
+    health: Health,
+    *,
+    caption: str,
+    history: SiteHistory | None = None,
+) -> str:
     """Return a table of flagged gauges, one row each, in the given order."""
-    rows = "\n".join(flag_row(g) for g in gauges)
+    history = history or SiteHistory(available=False)
+    rows = "\n".join(flag_row(g, history) for g in gauges)
     return f"""<div class="gw-table-wrap">
 <table>
 <caption>{escape(caption)}</caption>
 <thead><tr><th scope="col">Station</th><th scope="col">River</th>
 <th scope="col">Rule</th><th scope="col" class="gw-num">{_NUMBER_HEADINGS[health]}</th>
-<th scope="col">Evidence</th><th scope="col">Gauge page</th></tr></thead>
+<th scope="col">Evidence</th><th scope="col">Flagged for</th>
+<th scope="col">Gauge page</th></tr></thead>
 <tbody>
 {rows}
 </tbody>
@@ -341,8 +364,9 @@ def flag_table(gauges: list[GaugeHealth], health: Health, *, caption: str) -> st
 </div>"""
 
 
-def flag_row(gauge: GaugeHealth) -> str:
+def flag_row(gauge: GaugeHealth, history: SiteHistory | None = None) -> str:
     """Return one table row for a flagged gauge, with ``data-health`` for scripts."""
+    history = history or SiteHistory(available=False)
     label = escape(gauge_label(gauge))
     river = escape(gauge.station.river) if gauge.station.river else "Not recorded"
     badge = layout.health_badge(gauge.health.value, _FLAG_LABELS[gauge.health])
@@ -352,8 +376,128 @@ def flag_row(gauge: GaugeHealth) -> str:
         f'<tr data-health="{gauge.health.value}"><th scope="row">{label}</th>'
         f"<td>{river}</td><td>{badge}</td>"
         f'<td class="gw-num">{escape(number_cell(gauge))}</td>'
-        f"<td>{escape(evidence(gauge))}</td><td>{link}</td></tr>"
+        f"<td>{escape(evidence(gauge))}</td>"
+        f"<td>{escape(flagged_for(gauge, history))}</td><td>{link}</td></tr>"
     )
+
+
+def flagged_for(gauge: GaugeHealth, history: SiteHistory) -> str:
+    """Return how long the gauge's flag has lasted, such as "3 days, since 12 Dec"."""
+    if not history.available:
+        return "No history yet"
+    wanted = "range" if gauge.health is Health.OUT_OF_RANGE else "freshness"
+    for problem in history.current(gauge.measure_id):
+        if problem.rule.value == wanted:
+            return lasted(problem)
+    return "No history yet"  # pragma: no cover - a flagged gauge always has one
+
+
+def lasted(problem: ProblemHistory) -> str:
+    """Return how long a problem lasted, such as "at least 2 days, since 9 Dec"."""
+    days = _count(problem.days_unhealthy, "day")
+    since = f"since {short_day(problem.since)}"
+    return f"at least {days}, {since}" if problem.uncertain else f"{days}, {since}"
+
+
+# Changes since the previous daily summary
+
+# What each flagged state is called in the changes tables.
+STATE_LABELS = {
+    "late": "Late",
+    "stale": "Flagged as silent",
+    "out-of-range": "Far outside its record",
+}
+
+
+def changes_section(model: SiteModel, history: SiteHistory) -> str:
+    """Return the new and resolved problems since the previous daily summary."""
+    heading = "Changes since yesterday"
+    if not history.available:
+        body = (
+            "<p>The daily history wasn't available for this build, so changes "
+            "since yesterday can't be shown.</p>"
+        )
+    elif history.previous is None:
+        body = (
+            "<p>Gaugewatch's daily history starts today, so changes since "
+            "yesterday will show from tomorrow.</p>"
+        )
+    else:
+        if history.gap:
+            heading = f"Changes since {short_day(history.previous)}"
+        body = _changes(model, history, history.previous)
+    return f"""<section class="gw-section" aria-labelledby="gw-changes-heading">
+<h2 id="gw-changes-heading">{heading}</h2>
+{body}
+</section>"""
+
+
+def _changes(model: SiteModel, history: SiteHistory, previous: date) -> str:
+    new, resolved, ongoing = history.new, history.resolved, history.ongoing
+    noun = _agree(len(new), "problem", "problems")
+    counts = (
+        f"<p>Since the daily summary of {long_day(previous)}: "
+        f"<strong>{len(new):,}</strong> new {noun}, "
+        f"<strong>{len(resolved):,}</strong> resolved and "
+        f"<strong>{len(ongoing):,}</strong> ongoing.</p>"
+    )
+    parts = [counts]
+    if history.gap:
+        parts.append(
+            f"<p>There's no daily summary between {long_day(previous)} and today, "
+            "for example after a failed run, so a new problem may have started "
+            "on a missing day.</p>"
+        )
+    names = {g.measure_id: gauge_label(g) for g in model.gauges}
+    if new:
+        parts.append(_change_table(new, names, caption="New problems", linked=True))
+    if resolved:
+        parts.append(
+            _change_table(resolved, names, caption="Resolved problems", linked=False)
+        )
+    return "\n".join(parts)
+
+
+def _change_table(
+    problems: tuple[ProblemHistory, ...],
+    names: dict[str, str],
+    *,
+    caption: str,
+    linked: bool,
+) -> str:
+    """Return a table of new problems (linking their pages) or resolved ones."""
+    rows = []
+    for problem in problems:
+        name = escape(names.get(problem.measure_id, problem.measure_id))
+        label = STATE_LABELS[problem.state]
+        if linked:
+            href = escape(gauge_path(problem.measure_id))
+            name = f'<a href="{href}">{name}</a>'
+        rows.append(
+            f'<tr><th scope="row">{name}</th><td>{label}</td>'
+            f"<td>{escape(lasted(problem))}</td></tr>"
+        )
+    lasted_heading = "Flagged for" if linked else "It lasted"
+    return f"""<div class="gw-table-wrap">
+<table>
+<caption>{caption}</caption>
+<thead><tr><th scope="col">Station</th><th scope="col">Problem</th>
+<th scope="col">{lasted_heading}</th></tr></thead>
+<tbody>
+{chr(10).join(rows)}
+</tbody>
+</table>
+</div>"""
+
+
+def short_day(day: date) -> str:
+    """Return a day such as "9 Dec"."""
+    return f"{day.day} {day:%b}"
+
+
+def long_day(day: date) -> str:
+    """Return a day such as "9 Dec 2026"."""
+    return f"{day.day} {day:%b %Y}"
 
 
 def gauge_label(gauge: GaugeHealth) -> str:

@@ -10,17 +10,19 @@ and parallel work on different pages never edits the same file.
 import importlib
 import pkgutil
 import shutil
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from importlib.resources import files
 from pathlib import Path, PurePosixPath
 from types import ModuleType
 
+from gaugewatch.history import load_summaries
 from gaugewatch.models import Problem, Station
 from gaugewatch.site import pages
 from gaugewatch.snapshots import Snapshot, load_window
 from gaugewatch.stations import load_stations
+from gaugewatch.summary import SummaryRow
 
 ASSETS = files("gaugewatch.site") / "assets"
 
@@ -29,12 +31,17 @@ PageBuilder = Callable[["SiteInput"], dict[str, str]]
 
 @dataclass(frozen=True)
 class SiteInput:
-    """Everything a page may draw on. Pages must not read files or the network."""
+    """Everything a page may draw on. Pages must not read files or the network.
+
+    ``summaries`` holds the daily summaries by day, or None if no summaries folder
+    was given (so the site can say the history wasn't available).
+    """
 
     built_at: datetime
     snapshots: tuple[Snapshot, ...]
     stations: tuple[Station, ...] | None
     problems: tuple[Problem, ...]
+    summaries: Mapping[date, Sequence[SummaryRow]] | None = None
 
     @property
     def latest(self) -> Snapshot | None:
@@ -46,15 +53,28 @@ class SiteError(Exception):
     """The site can't be built, for example two pages claim the same path."""
 
 
-def load_input(directory: Path, now: datetime) -> SiteInput:
-    """Read the window and the stored station list from the snapshot folder."""
+def load_input(
+    directory: Path, now: datetime, summaries: Path | None = None
+) -> SiteInput:
+    """Read the window and the stored station list from the snapshot folder.
+
+    Args:
+        directory: The snapshot folder.
+        now: When the site is being built.
+        summaries: A folder of daily summaries, such as ``summaries/`` in a clone
+            of the ``data`` branch. A missing folder means no history yet.
+    """
     snapshots, problems = load_window(directory, now)
     stored = load_stations(directory)
+    days, skipped = load_summaries(summaries) if summaries else (None, [])
     return SiteInput(
         built_at=now,
         snapshots=tuple(snapshots),
         stations=tuple(stored[0]) if stored else None,
-        problems=tuple(problems) + (tuple(stored[1]) if stored else ()),
+        problems=tuple(problems)
+        + (tuple(stored[1]) if stored else ())
+        + tuple(skipped),
+        summaries=days,
     )
 
 

@@ -7,8 +7,9 @@ from typing import Any
 
 from gaugewatch.commands.common import Context, add_snapshots_argument, print_problems
 from gaugewatch.site.build import load_input
+from gaugewatch.site.history import summary_rows
 from gaugewatch.site.model import build_model
-from gaugewatch.summary import summarise, write_summary
+from gaugewatch.summary import write_summary
 
 
 def register(subparsers: Any) -> None:
@@ -53,13 +54,7 @@ def run(args: argparse.Namespace, context: Context) -> int:
             file=sys.stderr,
         )
         return 1
-    gauges = build_model(site).gauges
-    rows = summarise(
-        latest.readings,
-        latest.taken_at,
-        [g.freshness for g in gauges if g.freshness is not None],
-        [g.range for g in gauges if g.range is not None],
-    )
+    rows = summary_rows(build_model(site), latest)
     output: Path = args.output
     write_summary(output, rows)
     print(f"Wrote {len(rows):,} summary rows to {output}.")

@@ -19,9 +19,11 @@ from gaugewatch.rules import (
 )
 from gaugewatch.site import charts, layout
 from gaugewatch.site.build import SiteInput
+from gaugewatch.site.history import SiteHistory, build_history
 from gaugewatch.site.model import GaugeHealth, Health, build_model
 from gaugewatch.site.paths import gauge_path
 from gaugewatch.snapshots import WINDOW
+from gaugewatch.summary import Rule
 
 PATH_TO_ROOT = "../"
 CHART_ID = "gw-gauge-chart"
@@ -38,14 +40,17 @@ SCALE_NAMES = {"Stage": "stage", "Downstream Stage": "downstage"}
 
 def build(site: SiteInput) -> dict[str, str]:
     """Return one page per flagged gauge, by its site path."""
+    model = build_model(site)
+    history = build_history(site, model)
     return {
-        gauge_path(gauge.measure_id): gauge_page(gauge)
-        for gauge in build_model(site).flagged
+        gauge_path(gauge.measure_id): gauge_page(gauge, history)
+        for gauge in model.flagged
     }
 
 
-def gauge_page(gauge: GaugeHealth) -> str:
+def gauge_page(gauge: GaugeHealth, history: SiteHistory | None = None) -> str:
     """Return the complete HTML page for one gauge."""
+    history = history or SiteHistory(available=False)
     label = gauge_name(gauge)
     body = "\n".join(
         (
@@ -53,6 +58,7 @@ def gauge_page(gauge: GaugeHealth) -> str:
             f"<h1>{escape(label)}</h1>",
             f"<p>{badge(gauge.health)}</p>",
             f'<p class="gw-lede">{escape(finding(gauge))}</p>',
+            f"<p>{escape(started(gauge, history))}</p>",
             accuracy_note(),
             '<section class="gw-section">',
             f"<h2>The last {WINDOW_DAYS} days</h2>",
@@ -96,6 +102,27 @@ def finding(gauge: GaugeHealth) -> str:
     if gauge.health is Health.STALE:
         return f"This gauge has been flagged as silent: its last reading was {ago}."
     return f"This gauge's latest reading is late: it was {ago}."
+
+
+# Each rule's problem, as the gauge page words it. By rule, not state: a gauge
+# that was late and is now silent has one freshness problem, since it went late.
+_PROBLEM_NAMES = {
+    Rule.FRESHNESS: "Without a recent reading",
+    Rule.RANGE: "Far outside its record",
+}
+
+
+def started(gauge: GaugeHealth, history: SiteHistory) -> str:
+    """Say since when the gauge has been flagged, from the daily history."""
+    if not history.available:
+        return "The daily history isn't available, so it isn't known when this started."
+    sentences = []
+    for problem in history.current(gauge.measure_id):
+        days = _plural(problem.days_unhealthy, "day")
+        span = f"at least {days}" if problem.uncertain else days
+        day = f"{problem.since.day} {problem.since:%b %Y}"
+        sentences.append(f"{_PROBLEM_NAMES[problem.rule]} for {span}, since {day}.")
+    return " ".join(sentences)
 
 
 def range_finding(judged: RangeJudgement, unit: str | None) -> str:

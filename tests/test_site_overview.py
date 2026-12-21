@@ -320,6 +320,7 @@ def test_silent_gauges_are_listed_longest_silent_first() -> None:
         '<td><span class="gw-badge gw-stale">Silent 48 h+</span></td>'
         '<td class="gw-num">720</td>'
         "<td>last reading 30 days ago, 15 Nov 2026 18:00 UTC</td>"
+        "<td>No history yet</td>"
         '<td><a href="gauges/silent-m.html">Gauge page</a></td></tr>'
     )
     assert "<td>Not recorded</td>" in rows[1]

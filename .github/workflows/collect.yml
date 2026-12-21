@@ -114,9 +114,28 @@ jobs:
           path: ${{ env.SNAPSHOTS }}
           key: snapshots-${{ github.run_id }}-${{ github.run_attempt }}
           fail-on-cache-miss: true
+      # The daily summaries give each problem its history. Read-only and shallow; if
+      # it fails (or `data` doesn't exist yet) the site still builds and says so.
+      - name: Fetch the daily summaries
+        id: summaries
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: data
+          path: data-branch
+          fetch-depth: 1
+          persist-credentials: false
       # Into a fresh folder outside the checkout, so nothing else ends up on the site.
       - name: Build the site
-        run: uv run --locked gaugewatch build-site --snapshots "$SNAPSHOTS" --output "$RUNNER_TEMP/site"
+        env:
+          FETCHED: ${{ steps.summaries.outcome }}
+        run: |
+          history=()
+          if [ "$FETCHED" = "success" ]; then
+            history=(--summaries data-branch/summaries)
+          fi
+          uv run --locked gaugewatch build-site --snapshots "$SNAPSHOTS" \
+            --output "$RUNNER_TEMP/site" "${history[@]}"
       - name: Upload the site
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
